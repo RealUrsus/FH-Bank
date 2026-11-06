@@ -20,6 +20,20 @@ const accountService = {
   },
 
   /**
+   * Get an account only if it belongs to the user (and optionally is of a given type)
+   * @param {number} accountId - Account ID
+   * @param {number} userId - Owner user ID
+   * @param {number} accountTypeId - Optional required account type
+   * @returns {Promise<object|null>} Account record, or null if not found / not owned
+   */
+  async getOwnedAccount(accountId, userId, accountTypeId = null) {
+    const account = await this.getAccount(accountId);
+    if (!account || account.UserID !== Number(userId)) return null;
+    if (accountTypeId !== null && account.AccountTypeID !== accountTypeId) return null;
+    return account;
+  },
+
+  /**
    * Get or create a chequing account for a user
    * @param {number} userId - User ID
    * @param {string} accountTypeName - Account type name (default: 'Chequing')

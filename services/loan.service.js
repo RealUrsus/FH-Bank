@@ -135,10 +135,7 @@ const loanService = {
    * @returns {Promise<void>}
    */
   async approveLoan(loanId) {
-    const loan = await this.getLoan(loanId);
-    if (!loan) {
-      throw new Error('Loan not found');
-    }
+    const loan = await this.getPendingLoan(loanId);
 
     await accountService.updateAccountStatus(loanId, STATUS.ACTIVE);
 
@@ -161,7 +158,30 @@ const loanService = {
    * @returns {Promise<void>}
    */
   async denyLoan(loanId) {
+    await this.getPendingLoan(loanId);
     await accountService.updateAccountStatus(loanId, STATUS.REJECTED);
+  },
+
+  /**
+   * Get a loan that is still awaiting a decision
+   * Prevents re-approving (re-activating) closed, paid off or rejected loans
+   * @param {number} loanId - Loan ID
+   * @returns {Promise<object>} Loan record
+   * @throws {Error} 404 if not found, 400 if not pending
+   */
+  async getPendingLoan(loanId) {
+    const loan = await this.getLoan(loanId);
+    if (!loan) {
+      const error = new Error('Loan not found');
+      error.status = 404;
+      throw error;
+    }
+    if (loan.StatusID !== STATUS.PENDING) {
+      const error = new Error(`Loan #${loanId} is ${loan.StatusName}, only pending loans can be approved or denied`);
+      error.status = 400;
+      throw error;
+    }
+    return loan;
   },
 
   /**

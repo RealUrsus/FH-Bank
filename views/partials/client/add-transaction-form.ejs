@@ -9,7 +9,7 @@
       </div>
       <!-- Modal Body -->
       <div class="modal-body">
-        <form id="addTransaction">
+        <form id="addTransaction" autocomplete="off">
           <div class="mb-3">
             <label for="type" class="form-label required">Transaction Type:</label>
             <select name="type" id="type" class="form-select">
@@ -47,7 +47,7 @@
       </div>
       <!-- Modal Footer -->
       <div class="modal-footer">
-        <button type="submit" form="addTransaction" class="btn btn-primary">Submit</button>
+        <button type="submit" form="addTransaction" class="btn btn-primary" id="submitTransaction">Submit</button>
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
       </div>
     </div>
@@ -57,20 +57,42 @@
 <script>
 document.addEventListener('DOMContentLoaded', function () {
   const form = document.getElementById('addTransaction');
+  const modalEl = document.getElementById('enter-transaction');
+  const submitButton = document.getElementById('submitTransaction');
 
   // Reimburse only applies to withdrawals
   const typeField = document.getElementById('type');
   const reimburseGroup = document.getElementById('reimburse-group');
   const reimburseBox = document.getElementById('reimburse');
-  typeField.addEventListener('change', function () {
-    const isWithdrawal = typeField.value === '2';
-    reimburseGroup.style.display = isWithdrawal ? '' : 'none';
-    if (!isWithdrawal) reimburseBox.checked = false;
-  });
+  const isWithdrawal = () => typeField.value === '2';
+
+  // Keep the checkbox visibility in sync with the selected type
+  function syncReimburse() {
+    reimburseGroup.style.display = isWithdrawal() ? '' : 'none';
+    if (!isWithdrawal()) reimburseBox.checked = false;
+  }
+
+  // Start every form call clean: no leftover values or Reimburse tick
+  function resetForm() {
+    form.reset();
+    form.querySelectorAll('.is-invalid').forEach((field) => field.classList.remove('is-invalid'));
+    syncReimburse();
+  }
+
+  typeField.addEventListener('change', syncReimburse);
+  modalEl.addEventListener('show.bs.modal', resetForm);
+  resetForm();
+
+  let submitting = false;
+
   form.addEventListener('submit', function (event) {
     event.preventDefault(); // Prevent default form submission
+    if (submitting) return; // Ignore double clicks while a request is in flight
 
     const formData = new FormData(form);
+    // Only send Reimburse for a withdrawal with the box visibly ticked
+    formData.delete('reimburse');
+    if (isWithdrawal() && reimburseBox.checked) formData.set('reimburse', '1');
     let isValid = true;
 
     // Validate required form fields (exclude description as it's optional)
@@ -98,6 +120,9 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     if (isValid) {
+      submitting = true;
+      submitButton.disabled = true;
+
       // Send data to server using Fetch API
       fetch('/client/transactions/add', {
         method: 'POST',
@@ -106,8 +131,8 @@ document.addEventListener('DOMContentLoaded', function () {
       })
         .then((response) => {
           if (response.ok) {
-            const modal = bootstrap.Modal.getInstance(document.getElementById('enter-transaction'));
-            modal.hide();
+            resetForm();
+            bootstrap.Modal.getInstance(modalEl).hide();
             location.reload();
           } else {
             throw new Error('Failed to submit form.');
@@ -116,6 +141,8 @@ document.addEventListener('DOMContentLoaded', function () {
         .catch((error) => {
           console.error('Error submitting form:', error);
           alert('An error occurred while submitting the form. Please try again.');
+          submitting = false;
+          submitButton.disabled = false;
         });
     } else {
       alert('Please fill in all required fields.');

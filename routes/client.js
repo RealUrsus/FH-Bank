@@ -16,7 +16,7 @@ const financialService = require('../services/financial.service');
 
 // Utils
 const { validateId, validateDateNotFuture, validateRequiredFields, validateAmount, validatePeriod } = require('../utils/validators');
-const { DATE_CONFIG, TRANSACTION_CATEGORIES, STATUS, TRANSACTION_TYPES } = require('../services/constants');
+const { DATE_CONFIG, TRANSACTION_CATEGORIES, STATUS, TRANSACTION_TYPES, ACCOUNT_TYPES } = require('../services/constants');
 const { buildReportFilters, buildTimeframeOptions } = require('../utils/reportHelpers');
 const { filterByStatus } = require('../utils/statusFilter');
 
@@ -24,6 +24,17 @@ const router = express.Router();
 
 // Middleware to load config for all routes handled by this router
 router.use(loadConfig);
+
+// Load an account owned by the logged-in client; 404 otherwise (don't reveal other clients' accounts)
+async function getOwnedAccountOr404(accountId, userId, accountTypeId) {
+  const account = await accountService.getOwnedAccount(accountId, userId, accountTypeId);
+  if (!account) {
+    const error = new Error('Account not found');
+    error.status = 404;
+    throw error;
+  }
+  return account;
+}
 
 // Middleware to fetch transactions by period
 const getTransactions = asyncHandler(async (req, res, next) => {
@@ -149,7 +160,7 @@ router.post('/transactions/add', asyncHandler(async (req, res) => {
   };
 
   // Reimburse applies to withdrawals only: also record a matching deposit
-  if (reimburse && Number(type) === TRANSACTION_TYPES.WITHDRAWAL) {
+  if (reimburse === '1' && Number(type) === TRANSACTION_TYPES.WITHDRAWAL) {
     await transactionService.createReimbursedWithdrawal(transaction);
   } else {
     await transactionService.createTransaction(transaction);
@@ -188,15 +199,8 @@ router.get('/loan/view', fetchLoans, asyncHandler(async (req, res) => {
 router.get('/loan/view/:loanId', asyncHandler(async (req, res) => {
   const loanId = validateId(req.params.loanId, 'loanId');
 
-  const account = await accountService.getAccount(loanId);
-
   // Security check: Ensure the loan belongs to the logged-in user
-  if (!account || account.UserID !== req.user.id) {
-    return res.status(403).render('error', {
-      message: 'Access denied',
-      error: { status: 403, stack: '' }
-    });
-  }
+  const account = await getOwnedAccountOr404(loanId, req.user.id, ACCOUNT_TYPES.LOAN);
 
   const transactions = await transactionService.getTransactions(loanId);
   const balance = await accountService.getBalance(loanId);
@@ -251,7 +255,8 @@ router.get('/gic/view', asyncHandler(async (req, res) => {
 router.get('/gic/view/:gicId', asyncHandler(async (req, res) => {
   const gicId = validateId(req.params.gicId, 'gicId');
 
-  const account = await accountService.getAccount(gicId);
+  // Security check: Ensure the GIC belongs to the logged-in user
+  const account = await getOwnedAccountOr404(gicId, req.user.id, ACCOUNT_TYPES.INVESTMENT);
   const transactions = await transactionService.getTransactions(gicId);
   const balance = await accountService.getBalance(gicId);
 
@@ -260,7 +265,7 @@ router.get('/gic/view/:gicId', asyncHandler(async (req, res) => {
 
 router.get('/gic/:confirmationId', asyncHandler(async (req, res) => {
   const confirmationId = validateId(req.params.confirmationId, 'confirmationId');
-  const account = await accountService.getAccount(confirmationId);
+  const account = await getOwnedAccountOr404(confirmationId, req.user.id, ACCOUNT_TYPES.INVESTMENT);
   res.render('client-gic-confirmation', { user: req.user, gic: account });
 }));
 
@@ -276,16 +281,30 @@ router.get('/transfer', fetchLoans, asyncHandler(async (req, res) => {
 }));
 
 router.post('/transfer', asyncHandler(async (req, res) => {
-  const { source, destination, amount } = req.body;
+  const { amount } = req.body;
 
-  validateRequiredFields({ source, destination, amount });
+  validateRequiredFields({ source: req.body.source, destination: req.body.destination, amount });
+  const source = validateId(req.body.source, 'source');
+  const destination = validateId(req.body.destination, 'destination');
   const validAmount = validateAmount(amount);
 
-  // Verification
-  const srcBalance = await accountService.getBalance(source);
+  // Ownership: money may only move from the client's own chequing to the client's own active loan
+  const srcAccount = await accountService.getOwnedAccount(source, req.user.id, ACCOUNT_TYPES.CHEQUING);
+  const dstAccount = await accountService.getOwnedAccount(destination, req.user.id, ACCOUNT_TYPES.LOAN);
+
+  if (!srcAccount || !dstAccount || source === destination) {
+    req.session.message = 'Invalid transfer accounts';
+    return res.redirect('/client/transfer');
+  }
+
+  if (dstAccount.StatusID !== STATUS.ACTIVE) {
+    req.session.message = 'Transfers are only allowed to active loans';
+    return res.redirect('/client/transfer');
+  }
+
+  // Only approved money can be transferred (pending entries are not reviewed yet)
+  const srcBalance = await accountService.getApprovedBalance(source);
   const dstBalance = await accountService.getBalance(destination);
-  const srcAccount = await accountService.getAccount(source);
-  const dstAccount = await accountService.getAccount(destination);
 
   if (srcBalance <= 0 || srcBalance < validAmount) {
     req.session.message = 'Insufficient funds for transfer';
