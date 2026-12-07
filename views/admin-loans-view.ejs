@@ -19,6 +19,13 @@
           <h3 class="mb-0">Client Loans</h3>
         </div>
 
+        <% if (typeof message !== 'undefined' && message) { %>
+        <div class="alert alert-warning alert-dismissible fade show" role="alert">
+          <%= message %>
+          <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+        </div>
+        <% } %>
+
         <!-- Client Selection -->
         <div class="card mb-4">
           <div class="card-body">
@@ -89,7 +96,7 @@
                       <td class="fw-bold">$<%= loan.PrincipalAmount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}) %></td>
                       <td><%= loan.InterestRate %>%</td>
                       <td><%= loan.Term %> months</td>
-                      <td><span class="badge bg-<%= loan.StatusName === 'Active' ? 'success' : loan.StatusName === 'Pending' ? 'warning' : loan.StatusName === 'Closed' || loan.StatusName === 'Paid Off' ? 'secondary' : 'danger' %>"><%= loan.StatusName %></span></td>
+                      <td><span class="badge bg-<%= loan.StatusName === 'Active' ? 'success' : loan.StatusName === 'Pending' ? 'warning' : loan.StatusName === 'Approved' ? 'info' : loan.StatusName === 'Closed' || loan.StatusName === 'Paid Off' ? 'secondary' : 'danger' %>"><%= loan.StatusName %></span></td>
                       <td><%= loan.Description %></td>
                       <td class="text-center">
                         <div class="btn-group" role="group">
@@ -139,6 +146,8 @@
           <p class="text-muted">Please select a client from the dropdown above to view their loans.</p>
         </div>
         <% } %>
+
+        <%- include('partials/admin/loan-status-legend'); %>
       </div>
     </main>
     <footer>

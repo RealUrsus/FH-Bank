@@ -1,0 +1,44 @@
+<!-- Loan status legend: lifecycle of a loan and what each status means -->
+<div class="card mt-4">
+  <div class="card-body">
+    <h6 class="card-title mb-3">
+      <i data-feather="info" class="icon-md"></i>
+      Loan Status Legend
+    </h6>
+    <p class="small text-muted mb-3">
+      Pending &rarr; Approved &rarr; Active &rarr; Paid Off / Closed
+    </p>
+    <table class="table table-sm small mb-2 align-middle">
+      <tbody>
+        <tr>
+          <td class="text-nowrap"><span class="badge bg-warning text-dark">Pending</span></td>
+          <td>Requested by the client, waiting for an admin decision.</td>
+        </tr>
+        <tr>
+          <td class="text-nowrap"><span class="badge bg-info">Approved</span></td>
+          <td>Approved by an admin, money <strong>not yet paid out</strong>. At the first midnight after the start date, the principal is deposited to the client's chequing account and the loan becomes Active.</td>
+        </tr>
+        <tr>
+          <td class="text-nowrap"><span class="badge bg-success">Active</span></td>
+          <td>Money paid out. Interest (if any; 0% is fine) is withdrawn from chequing on the payment schedule. Repayments go into the loan and only need to cover the principal.</td>
+        </tr>
+        <tr>
+          <td class="text-nowrap"><span class="badge bg-danger">Rejected</span></td>
+          <td>Request denied by an admin. No money moves.</td>
+        </tr>
+        <tr>
+          <td class="text-nowrap"><span class="badge bg-secondary">Paid Off</span></td>
+          <td>Client repaid the principal before maturity; interest since the last payment was withdrawn from chequing.</td>
+        </tr>
+        <tr>
+          <td class="text-nowrap"><span class="badge bg-secondary">Closed</span></td>
+          <td>Reached maturity; remaining principal and any unpaid interest were withdrawn from chequing.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="small text-muted mb-0">
+      <i data-feather="alert-triangle" class="icon-sm"></i>
+      To approve a loan on the Edit page, choose <strong>Approved</strong>, not Active. Setting Active directly skips the payout.
+    </p>
+  </div>
+</div>

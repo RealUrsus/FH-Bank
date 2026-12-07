@@ -30,12 +30,12 @@ async function forEachActive(label, items, action) {
 }
 
 /**
- * Disburse approved loans on their start date
+ * Disburse approved loans whose start date has passed, then set them active
  */
 async function disburseLoanFunds() {
-  const loans = await loanService.getActiveLoans();
+  const loans = await loanService.getApprovedLoans();
   return forEachActive('Disbursing loan funds', loans, async ({ AccountID }) =>
-    await loanService.disburseLoan(AccountID) && `Loan ${AccountID} funds disbursed to chequing account`);
+    await loanService.disburseLoan(AccountID) && `Loan ${AccountID} funds disbursed to chequing account, status set to Active`);
 }
 
 /**

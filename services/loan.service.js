@@ -8,8 +8,18 @@ const accountService = require('./account.service');
 const transactionService = require('./transaction.service');
 const financialService = require('./financial.service');
 const maturityLogger = require('./maturity-logger.service');
-const { todayString, yesterdayString, parseLocalDate, daysUntil } = require('../utils/dates');
+const { todayString, formatDate, addDays, addMonths, daysBetween, daysUntil } = require('../utils/dates');
 const { ACCOUNT_TYPES, STATUS, TRANSACTION_TYPES, PAYMENT_FREQUENCIES, FINANCIAL_CONFIG } = require('./constants');
+
+/** Round to cents */
+const roundMoney = (amount) => Math.round(amount * 100) / 100;
+
+/** Labels used in interest transaction descriptions */
+const PAYMENT_FREQUENCY_LABELS = {
+  [PAYMENT_FREQUENCIES.BI_WEEKLY]: 'Bi-weekly',
+  [PAYMENT_FREQUENCIES.MONTHLY]: 'Monthly',
+  [PAYMENT_FREQUENCIES.ANNUALLY]: 'Annual'
+};
 
 const loanService = {
   /**
@@ -75,6 +85,18 @@ const loanService = {
   },
 
   /**
+   * Get approved loans waiting for disbursement
+   * @returns {Promise<Array>} Array of approved (not yet disbursed) loans
+   */
+  async getApprovedLoans() {
+    return await db.queryMany(
+      `SELECT * FROM Accounts
+       WHERE AccountTypeID = ? AND StatusID = ?`,
+      [ACCOUNT_TYPES.LOAN, STATUS.APPROVED]
+    );
+  },
+
+  /**
    * Get all pending loan requests
    * @returns {Promise<Array>} Array of pending loans
    */
@@ -130,14 +152,15 @@ const loanService = {
 
   /**
    * Approve a loan request
-   * Funds will be disbursed on the start date during daily tasks
+   * Sets status to APPROVED. At the first midnight after the start date the
+   * daily task deposits the funds to chequing and switches the loan to ACTIVE.
    * @param {number} loanId - Loan ID
    * @returns {Promise<void>}
    */
   async approveLoan(loanId) {
     const loan = await this.getPendingLoan(loanId);
 
-    await accountService.updateAccountStatus(loanId, STATUS.ACTIVE);
+    await accountService.updateAccountStatus(loanId, STATUS.APPROVED);
 
     // Log approval event
     maturityLogger.logLoanApproval({
@@ -195,17 +218,121 @@ const loanService = {
   },
 
   /**
-   * Delete a loan
+   * Statuses a loan can be deleted in: no money has moved yet
+   * (Active / Paid Off / Closed loans have disbursement and repayment history)
+   */
+  DELETABLE_STATUSES: [STATUS.PENDING, STATUS.REJECTED, STATUS.APPROVED],
+
+  /**
+   * Delete a loan that has not moved money yet
    * @param {number} loanId - Loan ID
    * @returns {Promise<void>}
+   * @throws {Error} 404 if not found, 400 if the loan already moved money
    */
   async deleteLoan(loanId) {
+    const loan = await this.getLoan(loanId);
+    if (!loan) {
+      const error = new Error('Loan not found');
+      error.status = 404;
+      throw error;
+    }
+    if (!this.DELETABLE_STATUSES.includes(loan.StatusID)) {
+      const error = new Error(`Loan #${loanId} is ${loan.StatusName} and has money history, so it cannot be deleted. Set its status to Closed instead (Edit), or change the status first if you really need to delete it.`);
+      error.status = 400;
+      throw error;
+    }
     await accountService.deleteAccount(loanId);
   },
 
   /**
+   * Interest charged per payment period (simple interest on the principal)
+   * @param {object} loan - Loan record
+   * @returns {number|null} Amount per period, or null if the loan has no periodic payments (at maturity / unknown)
+   */
+  periodInterest(loan) {
+    const yearly = parseFloat(loan.PrincipalAmount) * (parseFloat(loan.InterestRate) || 0) / 100;
+    switch (loan.PaymentFrequencyID) {
+      case PAYMENT_FREQUENCIES.BI_WEEKLY: return roundMoney(yearly / 26);
+      case PAYMENT_FREQUENCIES.MONTHLY: return roundMoney(yearly / 12);
+      case PAYMENT_FREQUENCIES.ANNUALLY: return roundMoney(yearly);
+      default: return null;
+    }
+  },
+
+  /**
+   * Interest due dates of a loan over its whole term ('YYYY-MM-DD', ascending)
+   * Bi-weekly: every 14 days; monthly: same day each month (clamped to month end);
+   * annually: each anniversary. Never past the maturity date.
+   * @param {object} loan - Loan record
+   * @returns {string[]} Due dates
+   */
+  getInterestDueDates(loan) {
+    if (!loan.StartDate) return [];
+    const term = Number(loan.Term) || 0;
+    const maturity = formatDate(financialService.calculateMaturityDate(loan.StartDate, term));
+    const dates = [];
+
+    if (loan.PaymentFrequencyID === PAYMENT_FREQUENCIES.BI_WEEKLY) {
+      // Upper bound guards against an endless loop on an invalid start date (NaN dates never compare >)
+      const maxPeriods = Math.ceil(term / 12 * 27) + 1;
+      for (let k = 1; k <= maxPeriods; k++) {
+        const date = formatDate(addDays(loan.StartDate, 14 * k));
+        if (date > maturity) break;
+        dates.push(date);
+      }
+    } else if (loan.PaymentFrequencyID === PAYMENT_FREQUENCIES.MONTHLY) {
+      for (let k = 1; k <= term; k++) {
+        dates.push(formatDate(addMonths(loan.StartDate, k)));
+      }
+    } else if (loan.PaymentFrequencyID === PAYMENT_FREQUENCIES.ANNUALLY) {
+      for (let k = 12; k <= term; k += 12) {
+        dates.push(formatDate(addMonths(loan.StartDate, k)));
+      }
+    }
+    return dates;
+  },
+
+  /**
+   * Total simple interest of a loan over its full term
+   * @param {object} loan - Loan record
+   * @returns {number} Total interest
+   */
+  totalTermInterest(loan) {
+    const principal = parseFloat(loan.PrincipalAmount);
+    const rate = parseFloat(loan.InterestRate) || 0;
+    const term = Number(loan.Term) || 0;
+    return roundMoney(principal * rate / 100 * term / 12);
+  },
+
+  /**
+   * Interest accrued since the last interest charge (or start date), prorated by days
+   * Charged when a loan is paid off early
+   * @param {object} loan - Loan record
+   * @returns {number} Accrued interest
+   */
+  accruedSinceLastCharge(loan) {
+    const from = loan.LastInterestDate || loan.StartDate;
+    const days = Math.max(0, daysBetween(from, todayString()));
+    const principal = parseFloat(loan.PrincipalAmount);
+    const rate = parseFloat(loan.InterestRate) || 0;
+    return roundMoney(principal * rate / 100 * days / 365);
+  },
+
+  /**
+   * Principal still owed on the loan (interest is paid from chequing, not into the loan)
+   * @param {object} loan - Loan record
+   * @param {number} balance - Loan account balance (repayments made)
+   * @returns {number} Remaining principal, never negative
+   */
+  remainingPrincipal(loan, balance) {
+    return Math.max(0, roundMoney(parseFloat(loan.PrincipalAmount) - (parseFloat(balance) || 0)));
+  },
+
+  /**
    * Check if a loan is paid off and update status
-   * Daily check at midnight: if paid-off balance (principal + accrued interest to yesterday - current balance) <= 0
+   * Daily check at midnight: paid off when repayments into the loan cover the principal.
+   * Interest accrued since the last interest charge is then withdrawn from chequing
+   * (covers at-maturity loans repaid early; $0 at 0% interest).
    * @param {number} loanId - Loan ID
    * @returns {Promise<boolean>} True if loan was marked as paid off
    */
@@ -216,20 +343,28 @@ const loanService = {
     }
 
     const balance = await accountService.getBalance(loanId);
-
-    // Calculate paid-off amount: principal + accrued interest to yesterday - current balance
-    const principal = parseFloat(loan.PrincipalAmount);
-    const interestRate = parseFloat(loan.InterestRate);
-    const accruedInterest = financialService.calculateAccruedInterestToYesterday(principal, interestRate, loan.StartDate);
-    const paidOffAmount = principal + accruedInterest - balance;
-
-    // If paid-off amount is 0 or negative (fully paid), mark as paid off
-    if (paidOffAmount <= FINANCIAL_CONFIG.ROUNDING_TOLERANCE) {
-      await accountService.updateAccountStatus(loanId, STATUS.PAID_OFF);
-      return true;
+    if (this.remainingPrincipal(loan, balance) > FINANCIAL_CONFIG.ROUNDING_TOLERANCE) {
+      return false;
     }
 
-    return false;
+    const interest = this.accruedSinceLastCharge(loan);
+    const chequingAccountId = interest > 0 ? await accountService.getChequingAccountId(loan.UserID) : null;
+
+    await db.transaction(async () => {
+      if (interest > 0) {
+        await transactionService.createSystemTransaction({
+          accountId: chequingAccountId,
+          transactionTypeId: TRANSACTION_TYPES.WITHDRAWAL,
+          amount: interest,
+          description: `Loan interest to payoff date - Loan #${loanId} (${loan.InterestRate}% APR)`
+        });
+      }
+      await db.run(
+        'UPDATE Accounts SET StatusID = ?, LastInterestDate = ? WHERE AccountID = ?',
+        [STATUS.PAID_OFF, todayString(), loanId]
+      );
+    });
+    return true;
   },
 
   /**
@@ -261,33 +396,51 @@ const loanService = {
   },
 
   /**
-   * Disburse loan funds to chequing account on start date
-   * Called by daily tasks to check if loan should be disbursed today
+   * Disburse an approved loan: deposit the principal to chequing and set the loan ACTIVE
+   * Called by daily tasks at midnight. A loan is due once its start date has passed
+   * (StartDate before today), so a missed run (server down, clock change) catches up
+   * on the next one. Status change and deposit are one DB transaction, and the
+   * status flip is conditional on APPROVED, so a loan is never paid twice.
    * @param {number} loanId - Loan ID
    * @returns {Promise<boolean>} True if loan was disbursed
    */
   async disburseLoan(loanId) {
     const loan = await this.getLoan(loanId);
-    if (!loan || loan.StatusID !== STATUS.ACTIVE) {
+    if (!loan || loan.StatusID !== STATUS.APPROVED) {
       return false;
     }
 
-    // EOD runs at midnight (start of next day), so check if yesterday was the start date
     // Compare date strings (loan.StartDate is stored as 'YYYY-MM-DD')
-    if (loan.StartDate !== yesterdayString()) {
+    if (!loan.StartDate || loan.StartDate >= todayString()) {
       return false;
     }
 
-    // Get user's chequing account
+    // Get user's chequing account (throws if missing; loan stays APPROVED and is retried next run)
     const chequingAccountId = await accountService.getChequingAccountId(loan.UserID);
+    const principal = parseFloat(loan.PrincipalAmount);
 
-    // Deposit loan principal to chequing account
-    await transactionService.createSystemTransaction({
-      accountId: chequingAccountId,
-      transactionTypeId: TRANSACTION_TYPES.DEPOSIT,
-      amount: loan.PrincipalAmount,
-      description: `Loan disbursement - Loan #${loanId} ($${loan.PrincipalAmount.toFixed(2)} at ${loan.InterestRate}% APR)`
+    const disbursed = await db.transaction(async () => {
+      const { changes } = await db.run(
+        'UPDATE Accounts SET StatusID = ? WHERE AccountID = ? AND StatusID = ?',
+        [STATUS.ACTIVE, loanId, STATUS.APPROVED]
+      );
+      if (changes !== 1) {
+        return false; // already disbursed by another run
+      }
+
+      // Deposit loan principal to chequing account
+      await transactionService.createSystemTransaction({
+        accountId: chequingAccountId,
+        transactionTypeId: TRANSACTION_TYPES.DEPOSIT,
+        amount: principal,
+        description: `Loan disbursement - Loan #${loanId} ($${principal.toFixed(2)} at ${loan.InterestRate}% APR)`
+      });
+      return true;
     });
+
+    if (!disbursed) {
+      return false;
+    }
 
     // Log disbursement event
     maturityLogger.logLoanDisbursement({
@@ -303,9 +456,12 @@ const loanService = {
 
   /**
    * Process loan interest based on payment frequency
-   * Charges interest bi-weekly, monthly, annually, or at maturity from chequing account
+   * Withdraws interest from chequing for every due date after LastInterestDate
+   * (or StartDate) up to today, so missed daily runs are caught up and a due date
+   * is never charged twice. At-maturity loans are charged in checkLoanMaturity().
+   * At 0% interest no transaction is created, only LastInterestDate advances.
    * @param {number} loanId - Loan ID
-   * @returns {Promise<number|null>} Transaction ID or null if not applicable
+   * @returns {Promise<number[]|null>} Created transaction IDs, or null if nothing was charged
    */
   async processLoanInterest(loanId) {
     const loan = await this.getLoan(loanId);
@@ -313,77 +469,47 @@ const loanService = {
       return null;
     }
 
-    const now = new Date();
+    const perPeriod = this.periodInterest(loan);
+    if (perPeriod === null) {
+      return null; // at maturity or no payment frequency
+    }
 
-    const startDate = parseLocalDate(loan.StartDate);
-
-    // Calculate days elapsed since loan start
-    const daysElapsed = Math.floor((now - startDate) / (1000 * 60 * 60 * 24));
-
-    // Calculate months elapsed since loan start
-    const monthsElapsed = (now.getFullYear() - startDate.getFullYear()) * 12 +
-                          (now.getMonth() - startDate.getMonth());
-
-    // Check if today is the anniversary day of the month
-    const isAnniversaryDay = now.getDate() === startDate.getDate();
-
-    let isDue = false;
-    let interestAmount = 0;
-    let periodDescription = '';
-
-    if (loan.PaymentFrequencyID === PAYMENT_FREQUENCIES.BI_WEEKLY) {
-      // Bi-weekly payment: Due every 14 days after the start date
-      // Example: Loan starts on Jan 1 -> payments on Jan 15, Jan 29, Feb 12, etc.
-      if (daysElapsed > 0 && daysElapsed % 14 === 0) {
-        isDue = true;
-        // Bi-weekly interest: Annual rate / 26 periods per year
-        interestAmount = Math.round((loan.PrincipalAmount * loan.InterestRate / 100) / 26 * 100) / 100;
-        periodDescription = 'Bi-weekly';
-      }
-    } else if (loan.PaymentFrequencyID === PAYMENT_FREQUENCIES.MONTHLY) {
-      // Monthly payment: Due on the same day each month after the start date
-      // Example: Loan starts on Jan 15 -> payments on Feb 15, Mar 15, etc.
-      if (monthsElapsed > 0 && isAnniversaryDay) {
-        isDue = true;
-        interestAmount = Math.round((loan.PrincipalAmount * loan.InterestRate / 100) / 12 * 100) / 100;
-        periodDescription = 'Monthly';
-      }
-    } else if (loan.PaymentFrequencyID === PAYMENT_FREQUENCIES.ANNUALLY) {
-      // Annual payment: Due on the same date each year after the start date
-      // Example: Loan starts on Jan 15, 2024 -> payment on Jan 15, 2025
-      if (monthsElapsed > 0 && monthsElapsed % 12 === 0 && isAnniversaryDay) {
-        isDue = true;
-        interestAmount = Math.round(loan.PrincipalAmount * loan.InterestRate / 100 * 100) / 100;
-        periodDescription = 'Annual';
-      }
-    } else if (loan.PaymentFrequencyID === PAYMENT_FREQUENCIES.AT_MATURITY) {
-      // At maturity payment: Interest is only charged when loan reaches maturity
-      // No periodic interest payments - all interest is due at maturity
-      // This is handled in checkLoanMaturity(), so no interest charged here
+    const today = todayString();
+    const from = loan.LastInterestDate || loan.StartDate;
+    const dueDates = this.getInterestDueDates(loan).filter(date => date > from && date <= today);
+    if (dueDates.length === 0) {
       return null;
     }
 
-    if (!isDue || interestAmount <= 0) {
-      return null;
-    }
+    const label = PAYMENT_FREQUENCY_LABELS[loan.PaymentFrequencyID];
+    const chequingAccountId = perPeriod > 0 ? await accountService.getChequingAccountId(loan.UserID) : null;
+    const transactionIds = [];
 
-    // Get user's chequing account
-    const chequingAccountId = await accountService.getChequingAccountId(loan.UserID);
-
-    // Withdraw interest from chequing account
-    const transactionId = await transactionService.createSystemTransaction({
-      accountId: chequingAccountId,
-      transactionTypeId: TRANSACTION_TYPES.WITHDRAWAL,
-      amount: interestAmount,
-      description: `${periodDescription} loan interest payment - Loan #${loanId} (${loan.InterestRate}% APR)`
+    await db.transaction(async () => {
+      if (perPeriod > 0) {
+        for (const dueDate of dueDates) {
+          transactionIds.push(await transactionService.createSystemTransaction({
+            accountId: chequingAccountId,
+            transactionTypeId: TRANSACTION_TYPES.WITHDRAWAL,
+            amount: perPeriod,
+            description: `${label} loan interest payment due ${dueDate} - Loan #${loanId} (${loan.InterestRate}% APR)`
+          }));
+        }
+      }
+      await db.run(
+        'UPDATE Accounts SET LastInterestDate = ? WHERE AccountID = ?',
+        [dueDates[dueDates.length - 1], loanId]
+      );
     });
 
-    return transactionId;
+    return transactionIds.length > 0 ? transactionIds : null;
   },
 
   /**
    * Check loan maturity and process accordingly
-   * Logs matured loans, withdraws remaining balance, and closes the loan
+   * Withdraws from chequing the remaining principal plus any interest not yet charged
+   * (all interest for at-maturity loans; the final partial period for periodic loans),
+   * then closes the loan.
    * @param {number} loanId - Loan ID
    * @returns {Promise<boolean>} True if loan has matured and was processed
    */
@@ -403,26 +529,41 @@ const loanService = {
       return false;
     }
 
-    // Calculate remaining balance owed on the loan
+    // Remaining principal owed on the loan (repayments are deposits into the loan account)
     const currentBalance = await accountService.getBalance(loanId);
-    const remainingBalance = Math.round((loan.PrincipalAmount - currentBalance) * 100) / 100;
+    const principal = parseFloat(loan.PrincipalAmount);
+    const remainingBalance = this.remainingPrincipal(loan, currentBalance);
+
+    // Interest not yet charged by periodic payments (processLoanInterest runs before this)
+    const perPeriod = this.periodInterest(loan) || 0;
+    const chargedInterest = roundMoney(this.getInterestDueDates(loan).length * perPeriod);
+    const unpaidInterest = Math.max(0, roundMoney(this.totalTermInterest(loan) - chargedInterest));
+    const interestDue = unpaidInterest > FINANCIAL_CONFIG.ROUNDING_TOLERANCE ? unpaidInterest : 0;
 
     // Log maturity event
     maturityLogger.logLoanMaturity({
       loanId,
       userId: loan.UserID,
       userName: `${loan.Name} ${loan.Surname}`,
-      principal: loan.PrincipalAmount,
+      principal,
       balancePaid: currentBalance,
       remaining: remainingBalance
     });
 
-    // Get user's chequing account
-    const chequingAccountId = await accountService.getChequingAccountId(loan.UserID);
+    const needsChequing = remainingBalance > 0 || interestDue > 0;
+    const chequingAccountId = needsChequing ? await accountService.getChequingAccountId(loan.UserID) : null;
 
-    // Perform final withdrawal and status update atomically
+    // Perform final withdrawals and status update atomically
     await db.transaction(async () => {
-      // Withdraw remaining loan balance from chequing account if any balance remains
+      if (interestDue > 0) {
+        await transactionService.createSystemTransaction({
+          accountId: chequingAccountId,
+          transactionTypeId: TRANSACTION_TYPES.WITHDRAWAL,
+          amount: interestDue,
+          description: `Loan maturity - Interest for Loan #${loanId} (${loan.InterestRate}% APR)`
+        });
+      }
+
       if (remainingBalance > 0) {
         await transactionService.createSystemTransaction({
           accountId: chequingAccountId,
@@ -433,14 +574,17 @@ const loanService = {
       }
 
       // Update loan status to CLOSED (consistent with GIC maturity handling)
-      await accountService.updateAccountStatus(loanId, STATUS.CLOSED);
+      await db.run(
+        'UPDATE Accounts SET StatusID = ?, LastInterestDate = ? WHERE AccountID = ?',
+        [STATUS.CLOSED, todayString(), loanId]
+      );
     });
 
     // Log closure event
     maturityLogger.logLoanClosure({
       loanId,
       userId: loan.UserID,
-      finalPayment: remainingBalance
+      finalPayment: roundMoney(remainingBalance + interestDue)
     });
 
     return true;

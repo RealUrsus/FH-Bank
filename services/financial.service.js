@@ -4,7 +4,7 @@
  */
 
 const { FINANCIAL_CONFIG } = require('./constants');
-const { parseLocalDate, startOfDay, addDays } = require('../utils/dates');
+const { parseLocalDate, startOfDay, addDays, addMonths } = require('../utils/dates');
 
 const financialService = {
   /**
@@ -56,9 +56,8 @@ const financialService = {
    * @returns {Date} Maturity date
    */
   calculateMaturityDate(startDate, termMonths) {
-    const maturity = parseLocalDate(startDate);
-    maturity.setMonth(maturity.getMonth() + termMonths);
-    return maturity;
+    // Clamped to month end: Aug 31 + 6 months = Feb 28, not Mar 3
+    return addMonths(startDate, Number(termMonths) || 0);
   },
 
   /**

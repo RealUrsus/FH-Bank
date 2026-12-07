@@ -58,6 +58,33 @@ function addDays(value, days) {
 }
 
 /**
+ * Copy of a date shifted by a number of calendar months, clamped to the end
+ * of the target month (Jan 31 + 1 month = Feb 28/29, not Mar 3)
+ * @param {Date|string} value - Date or date string
+ * @param {number} months - Months to add
+ * @returns {Date} Shifted date
+ */
+function addMonths(value, months) {
+  const date = parseLocalDate(value);
+  const day = date.getDate();
+  date.setDate(1);
+  date.setMonth(date.getMonth() + Number(months));
+  const lastDay = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+  date.setDate(Math.min(day, lastDay));
+  return date;
+}
+
+/**
+ * Whole calendar days from one date to another (DST-safe)
+ * @param {Date|string} from - Start date
+ * @param {Date|string} to - End date
+ * @returns {number} Days (negative if 'to' is before 'from')
+ */
+function daysBetween(from, to) {
+  return Math.round((startOfDay(to) - startOfDay(from)) / MS_PER_DAY);
+}
+
+/**
  * Today as 'YYYY-MM-DD'
  * @returns {string} Local date string
  */
@@ -96,6 +123,8 @@ module.exports = {
   parseLocalDate,
   startOfDay,
   addDays,
+  addMonths,
+  daysBetween,
   todayString,
   yesterdayString,
   isFutureDate,

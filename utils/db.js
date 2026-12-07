@@ -104,6 +104,14 @@ db.serialize(() => {
     }
   });
 
+  // Migration: Add LastInterestDate column to Accounts (last loan interest due date charged;
+  // NULL = none yet, counted from StartDate). Lets missed daily runs catch up without double charging.
+  db.run(`ALTER TABLE Accounts ADD COLUMN LastInterestDate DATE DEFAULT NULL`, (err) => {
+    if (err && !err.message.includes('duplicate column')) {
+      console.error('Error adding LastInterestDate column:', err);
+    }
+  });
+
   db.run(`CREATE TABLE IF NOT EXISTS Users (
       UserID INTEGER PRIMARY KEY AUTOINCREMENT,
       Username TEXT NOT NULL UNIQUE,

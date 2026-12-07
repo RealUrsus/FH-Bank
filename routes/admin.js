@@ -180,21 +180,17 @@ router.post('/loans/deny', asyncHandler(async (req, res) => {
   res.redirect('/admin/loans/requests');
 }));
 
-router.post('/loans/update', asyncHandler(async (req, res) => {
-  const { id, clientId } = req.body;
-  validateId(clientId, 'clientId');
-  validateId(id, 'loan id');
-
-  await loanService.approveLoan(id);
-  res.redirect(`/admin/loans/view?clientId=${clientId}`);
-}));
-
 router.post('/loans/delete', asyncHandler(async (req, res) => {
   const { id, clientId } = req.body;
   validateId(clientId, 'clientId');
   validateId(id, 'loan id');
 
-  await loanService.deleteLoan(id);
+  try {
+    await loanService.deleteLoan(id);
+  } catch (error) {
+    if (error.status !== 400) throw error;
+    req.session.message = error.message;
+  }
   res.redirect(`/admin/loans/view?clientId=${clientId}`);
 }));
 

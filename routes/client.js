@@ -12,11 +12,10 @@ const loanService = require('../services/loan.service');
 const gicService = require('../services/gic.service');
 const agreementService = require('../services/agreement.service');
 const userService = require('../services/user.service');
-const financialService = require('../services/financial.service');
 
 // Utils
 const { validateId, validateDateNotFuture, validateRequiredFields, validateAmount, validatePeriod } = require('../utils/validators');
-const { DATE_CONFIG, TRANSACTION_CATEGORIES, STATUS, TRANSACTION_TYPES, ACCOUNT_TYPES } = require('../services/constants');
+const { DATE_CONFIG, TRANSACTION_CATEGORIES, STATUS, TRANSACTION_TYPES, ACCOUNT_TYPES, FINANCIAL_CONFIG } = require('../services/constants');
 const { buildReportFilters, buildTimeframeOptions } = require('../utils/reportHelpers');
 const { filterByStatus } = require('../utils/statusFilter');
 
@@ -311,14 +310,12 @@ router.post('/transfer', asyncHandler(async (req, res) => {
     return res.redirect('/client/transfer');
   }
 
-  // For loans, check if transfer exceeds the paid-off amount (principal + accrued interest to yesterday - current balance)
+  // For loans, check if transfer exceeds the remaining principal
+  // (interest is withdrawn from chequing on schedule, not paid into the loan)
   if (dstAccount.PrincipalAmount) {
-    const principal = parseFloat(dstAccount.PrincipalAmount);
-    const interestRate = parseFloat(dstAccount.InterestRate);
-    const accruedInterest = financialService.calculateAccruedInterestToYesterday(principal, interestRate, dstAccount.StartDate);
-    const paidOffAmount = principal + accruedInterest - dstBalance;
+    const paidOffAmount = loanService.remainingPrincipal(dstAccount, dstBalance);
 
-    if (validAmount > paidOffAmount) {
+    if (validAmount > paidOffAmount + FINANCIAL_CONFIG.ROUNDING_TOLERANCE) {
       req.session.message = 'Transfer amount exceeds what is owed on the loan';
       return res.redirect('/client/transfer');
     }

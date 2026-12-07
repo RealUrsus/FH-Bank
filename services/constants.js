@@ -47,7 +47,7 @@ const TRANSACTION_TYPE_NAMES = {
 // Status Values
 // Usage:
 // - PENDING: Loan requests, pending transactions
-// - APPROVED: Approved transactions only (not used for accounts)
+// - APPROVED: Approved transactions; approved loans waiting for disbursement (daily task sets them ACTIVE)
 // - REJECTED: Rejected loan requests
 // - ACTIVE: Active loans, GICs, chequing accounts, agreements
 // - CLOSED: Closed/matured loans and GICs
